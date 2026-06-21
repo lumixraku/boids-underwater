@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Boids · 潜水员视角的鱼群</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #04141f; }
+    canvas { display: block; }
+
+    #hud {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      color: rgba(220, 240, 255, 0.85);
+      font: 13px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+      pointer-events: none;
+      user-select: none;
+    }
+    #hud b { color: #8fe3ff; }
+
+    #overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      background: radial-gradient(circle at 50% 40%, rgba(10, 50, 70, 0.55), rgba(2, 12, 20, 0.85));
+      color: #e6f6ff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      text-align: center;
+      cursor: pointer;
+      transition: opacity 0.5s ease;
+      z-index: 10;
+    }
+    #overlay h1 { font-size: 30px; font-weight: 600; letter-spacing: 1px; }
+    #overlay p { font-size: 15px; opacity: 0.85; max-width: 460px; line-height: 1.7; }
+    #overlay .keys { font-size: 13px; opacity: 0.7; }
+    #overlay .start {
+      margin-top: 6px;
+      padding: 10px 26px;
+      border: 1px solid rgba(143, 227, 255, 0.6);
+      border-radius: 999px;
+      font-size: 15px;
+      color: #8fe3ff;
+    }
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <b>WASD</b> / 方向键 游动 &nbsp;·&nbsp; <b>鼠标 / 触控板</b> 转动视角 &nbsp;·&nbsp; <b>空格 / Shift</b> 上浮 / 下潜 &nbsp;·&nbsp; <b>Esc</b> 释放鼠标
+  </div>
+
+  <div id="overlay">
+    <h1>🐟 鱼群 · Boids</h1>
+    <p>你是一名潜水员，漂浮在深海中，周围是成群结队、自主集群游动的鱼。</p>
+    <p class="keys">WASD / 方向键 控制前后左右 · 空格上浮 · Shift 下潜 · 移动鼠标转动视角</p>
+    <div class="start">点击进入水中</div>
+  </div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+    // ---------------------------------------------------------------------
+    // 基础场景 — 水下氛围
+    // ---------------------------------------------------------------------
+    const WATER_COLOR = new THREE.Color(0x0a3a52);
+
+    const scene = new THREE.Scene();
+    scene.background = WATER_COLOR;
+    // 指数雾营造浑浊海水中能见度有限的感觉
+    scene.fog = new THREE.FogExp2(WATER_COLOR, 0.018);
+
+    const camera = new THREE.PerspectiveCamera(
+      72, window.innerWidth / window.innerHeight, 0.1, 600
+    );
+    camera.position.set(0, 6, 40);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    // 灯光：上方阳光 + 半球环境光
+    const sun = new THREE.DirectionalLight(0xbdf3ff, 1.4);
+    sun.position.set(20, 80, 10);
+    scene.add(sun);
+
+    const hemi = new THREE.HemisphereLight(0x8fd6ff, 0x05202e, 0.9);
+    scene.add(hemi);
+
+    scene.add(new THREE.AmbientLight(0x113344, 0.6));
+
+    // ---------------------------------------------------------------------
+    // 海底
+    // ---------------------------------------------------------------------
+    {
+      const seabedGeo = new THREE.PlaneGeometry(800, 800, 64, 64);
+      const pos = seabedGeo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        // 起伏的沙丘
+        const x = pos.getX(i), y = pos.getY(i);
+        pos.setZ(i, Math.sin(x * 0.05) * 3 + Math.cos(y * 0.07) * 2.5 + Math.sin((x + y) * 0.02) * 4);
+      }
+      seabedGeo.computeVertexNormals();
+      const seabed = new THREE.Mesh(
+        seabedGeo,
+        new THREE.MeshStandardMaterial({ color: 0x12414f, roughness: 1, metalness: 0 })
+      );
+      seabed.rotation.x = -Math.PI / 2;
+      seabed.position.y = -40;
+      scene.add(seabed);
+    }
+
+    // ---------------------------------------------------------------------
+    // 上方光柱（god rays），增加纵深
+    // ---------------------------------------------------------------------
+    {
+      const rayMat = new THREE.MeshBasicMaterial({
+        color: 0x9fe8ff, transparent: true, opacity: 0.05,
+        side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending
+      });
+      for (let i = 0; i < 14; i++) {
+        const h = 120;
+        const ray = new THREE.Mesh(new THREE.ConeGeometry(6 + Math.random() * 8, h, 8, 1, true), rayMat);
+        ray.position.set((Math.random() - 0.5) * 160, 55, (Math.random() - 0.5) * 160);
+        ray.rotation.z = (Math.random() - 0.5) * 0.3;
+        scene.add(ray);
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // 漂浮的微粒（marine snow）
+    // ---------------------------------------------------------------------
+    {
+      const N = 1200;
+      const geo = new THREE.BufferGeometry();
+      const arr = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        arr[i * 3]     = (Math.random() - 0.5) * 180;
+        arr[i * 3 + 1] = (Math.random() - 0.5) * 100;
+        arr[i * 3 + 2] = (Math.random() - 0.5) * 180;
+      }
+      geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+      const particles = new THREE.Points(geo, new THREE.PointsMaterial({
+        color: 0xcdeeff, size: 0.25, transparent: true, opacity: 0.5,
+        depthWrite: false, sizeAttenuation: true
+      }));
+      scene.add(particles);
+      window.__particles = particles;
+    }
+
+    // ---------------------------------------------------------------------
+    // 鱼的几何体（身体 + 尾鳍），用 InstancedMesh 高效渲染整群
+    // ---------------------------------------------------------------------
+    // 一片扁平的鳍（在 X≈0 的 Z-Y 平面内），points 为 [z, y] 顶点，tris 为三角形索引
+    function flatFin(points, tris, color) {
+      const g = new THREE.BufferGeometry();
+      const pos = [];
+      for (const [z, y] of points) pos.push(0, y, z);
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setIndex(tris);
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(new Array(points.length * 2).fill(0), 2));
+      const cols = [];
+      for (let i = 0; i < points.length; i++) cols.push(color.r, color.g, color.b);
+      g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
+      g.computeVertexNormals();
+      return g;
+    }
+
+    function makeFishGeometry() {
+      // 鱼身侧面轮廓（半径, 沿体轴位置），绕轴旋转成纺锤形回转体
+      const stations = [
+        [-0.78, 0.015], // 尾柄末端
+        [-0.60, 0.07],
+        [-0.40, 0.14],
+        [-0.16, 0.22],
+        [ 0.10, 0.26],  // 最厚处（鳃后）
+        [ 0.34, 0.23],
+        [ 0.54, 0.16],
+        [ 0.68, 0.09],
+        [ 0.78, 0.015], // 吻部
+      ];
+      const profile = stations.map(([y, r]) => new THREE.Vector2(Math.max(r, 0.001), y));
+      const body = new THREE.LatheGeometry(profile, 18);
+      body.rotateX(Math.PI / 2);   // 旋转轴 Y → Z，吻部指向 +Z
+      body.scale(0.46, 1.0, 1.0);  // 侧扁：压窄 X 方向，鱼身变得「高而薄」
+
+      // 反荫蔽：背部深蓝、腹部银白 —— 真实鱼类的典型配色
+      const back = new THREE.Color(0x23455f);
+      const belly = new THREE.Color(0xe6eff5);
+      const bp = body.attributes.position;
+      const bcol = [];
+      for (let i = 0; i < bp.count; i++) {
+        const t = THREE.MathUtils.clamp(bp.getY(i) / 0.26 * 0.5 + 0.5, 0, 1);
+        const c = belly.clone().lerp(back, t);
+        bcol.push(c.r, c.g, c.b);
+      }
+      body.setAttribute('color', new THREE.Float32BufferAttribute(bcol, 3));
+
+      const finColor = new THREE.Color(0x5d7e96);
+
+      // 尾鳍（分叉的扇形）
+      const caudal = flatFin(
+        [[-0.76, 0], [-1.18, 0.36], [-0.96, 0], [-1.18, -0.36]],
+        [0, 1, 2, 0, 2, 3], finColor
+      );
+      // 背鳍
+      const dorsal = flatFin(
+        [[0.22, 0.235], [-0.46, 0.16], [-0.04, 0.46]],
+        [0, 1, 2], finColor
+      );
+      // 臀鳍
+      const anal = flatFin(
+        [[-0.02, -0.235], [-0.40, -0.15], [-0.20, -0.40]],
+        [0, 1, 2], finColor
+      );
+
+      return mergeGeometries([body, caudal, dorsal, anal]);
+    }
+
+    const NUM_FISH = 200;
+    const fishGeo = makeFishGeometry();
+    const fishMat = new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.45, metalness: 0.5,
+      side: THREE.DoubleSide   // 鳍是单层面片，双面可见
+    });
+    const fish = new THREE.InstancedMesh(fishGeo, fishMat, NUM_FISH);
+    fish.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    scene.add(fish);
+
+    // 每条鱼整体明暗略有差异，增加群体层次（与顶点颜色相乘）
+    const _c = new THREE.Color();
+    for (let i = 0; i < NUM_FISH; i++) {
+      const b = 0.82 + Math.random() * 0.18;
+      _c.setRGB(b, b, b * 1.02);
+      fish.setColorAt(i, _c);
+    }
+    if (fish.instanceColor) fish.instanceColor.needsUpdate = true;
+
+    // ---------------------------------------------------------------------
+    // Boids 数据
+    // ---------------------------------------------------------------------
+    const positions = [];
+    const velocities = [];
+    for (let i = 0; i < NUM_FISH; i++) {
+      positions.push(new THREE.Vector3(
+        (Math.random() - 0.5) * 50,
+        (Math.random() - 0.5) * 30,
+        (Math.random() - 0.5) * 50
+      ));
+      velocities.push(new THREE.Vector3(
+        (Math.random() - 0.5),
+        (Math.random() - 0.5) * 0.5,
+        (Math.random() - 0.5)
+      ).normalize().multiplyScalar(6));
+    }
+
+    // Boids 参数（偏向真实鱼群：转向平滑、群体紧凑、巡游从容）
+    const PARAMS = {
+      perception: 7,       // 邻居感知半径
+      separationDist: 2.0, // 分离距离
+      maxSpeed: 9,
+      minSpeed: 4.5,
+      maxForce: 7,         // 最大转向加速度（越小转向越平滑）
+      alignW: 1.5,         // 对齐：鱼群方向一致是真实鱼群最显著的特征
+      cohesionW: 1.0,
+      separationW: 1.4,
+      boundsRadius: 42,    // 活动范围（球）
+      boundsW: 4,
+      diverFear: 14,       // 受潜水员惊吓的距离
+      diverW: 8,
+      damping: 0.06,       // 速度阻尼，抑制抖动
+    };
+
+    // 复用的临时向量，避免每帧分配
+    const _align = new THREE.Vector3();
+    const _cohes = new THREE.Vector3();
+    const _separ = new THREE.Vector3();
+    const _diff = new THREE.Vector3();
+    const _steer = new THREE.Vector3();
+    const _accel = new THREE.Vector3();
+    const _tmp = new THREE.Vector3();
+    const _matrix = new THREE.Matrix4();
+    const _matrix2 = new THREE.Matrix4();
+    const _matrix3 = new THREE.Matrix4();
+    const _quat = new THREE.Quaternion();
+    const _scale = new THREE.Vector3(1, 1, 1);
+    const _up = new THREE.Vector3(0, 1, 0);
+    const _forward = new THREE.Vector3(0, 0, 1);
+
+    function limit(v, max) {
+      if (v.lengthSq() > max * max) v.setLength(max);
+      return v;
+    }
+
+    function updateBoids(dt, diverPos) {
+      for (let i = 0; i < NUM_FISH; i++) {
+        const pos = positions[i];
+        const vel = velocities[i];
+
+        _align.set(0, 0, 0);
+        _cohes.set(0, 0, 0);
+        _separ.set(0, 0, 0);
+        let total = 0;
+        let sepTotal = 0;
+
+        for (let j = 0; j < NUM_FISH; j++) {
+          if (i === j) continue;
+          const other = positions[j];
+          const d = pos.distanceTo(other);
+          if (d < PARAMS.perception) {
+            _align.add(velocities[j]);
+            _cohes.add(other);
+            total++;
+            if (d < PARAMS.separationDist && d > 0) {
+              _diff.subVectors(pos, other).divideScalar(d * d);
+              _separ.add(_diff);
+              sepTotal++;
+            }
+          }
+        }
+
+        _accel.set(0, 0, 0);
+
+        if (total > 0) {
+          // 对齐
+          _align.divideScalar(total).setLength(PARAMS.maxSpeed).sub(vel);
+          limit(_align, PARAMS.maxForce);
+          _accel.addScaledVector(_align, PARAMS.alignW);
+
+          // 聚合
+          _cohes.divideScalar(total).sub(pos);
+          if (_cohes.lengthSq() > 0) _cohes.setLength(PARAMS.maxSpeed).sub(vel);
+          limit(_cohes, PARAMS.maxForce);
+          _accel.addScaledVector(_cohes, PARAMS.cohesionW);
+        }
+
+        if (sepTotal > 0) {
+          _separ.divideScalar(sepTotal);
+          if (_separ.lengthSq() > 0) _separ.setLength(PARAMS.maxSpeed).sub(vel);
+          limit(_separ, PARAMS.maxForce);
+          _accel.addScaledVector(_separ, PARAMS.separationW);
+        }
+
+        // 边界：超出活动球面时拉回中心
+        const distFromCenter = pos.length();
+        if (distFromCenter > PARAMS.boundsRadius) {
+          _steer.copy(pos).multiplyScalar(-1).setLength(PARAMS.maxSpeed).sub(vel);
+          limit(_steer, PARAMS.maxForce * 2);
+          const over = (distFromCenter - PARAMS.boundsRadius) / 10;
+          _accel.addScaledVector(_steer, PARAMS.boundsW * (1 + over));
+        }
+
+        // 躲避潜水员
+        _diff.subVectors(pos, diverPos);
+        const dDiver = _diff.length();
+        if (dDiver < PARAMS.diverFear && dDiver > 0) {
+          _diff.setLength(PARAMS.maxSpeed).sub(vel);
+          limit(_diff, PARAMS.maxForce * 3);
+          const fear = 1 - dDiver / PARAMS.diverFear;
+          _accel.addScaledVector(_diff, PARAMS.diverW * fear);
+        }
+
+        // 积分 + 阻尼
+        vel.addScaledVector(_accel, dt);
+        vel.multiplyScalar(1 - PARAMS.damping * dt);
+
+        // 速度限制（保持最小巡游速度，鱼不会停下）
+        const speed = vel.length();
+        if (speed > PARAMS.maxSpeed) vel.setLength(PARAMS.maxSpeed);
+        else if (speed < PARAMS.minSpeed) vel.setLength(PARAMS.minSpeed);
+
+        pos.addScaledVector(vel, dt);
+      }
+
+      // 写入实例矩阵
+      const t = performance.now() * 0.001;
+      for (let i = 0; i < NUM_FISH; i++) {
+        const pos = positions[i];
+        const vel = velocities[i];
+        _tmp.copy(vel).normalize();
+        // 让鱼朝向游动方向
+        _quat.setFromUnitVectors(_forward, _tmp);
+
+        // 摆尾：绕鱼头附近的支点旋转 —— 头部基本不动、尾部左右摆，像真正在游
+        const speed = vel.length();
+        const headZ = 0.6;
+        const wiggle = Math.sin(t * (0.9 + speed * 0.18) + i * 1.7) * 0.11;
+        // PivotWiggle = T(headZ) · Ry(wiggle) · T(-headZ)
+        _matrix.makeTranslation(0, 0, -headZ);
+        _matrix2.makeRotationY(wiggle);
+        _matrix.premultiply(_matrix2);
+        _matrix3.makeTranslation(0, 0, headZ);
+        _matrix.premultiply(_matrix3);
+        // 再叠加朝向，并平移到世界坐标
+        _matrix2.makeRotationFromQuaternion(_quat);
+        _matrix.premultiply(_matrix2);
+        _matrix.elements[12] += pos.x;
+        _matrix.elements[13] += pos.y;
+        _matrix.elements[14] += pos.z;
+        fish.setMatrixAt(i, _matrix);
+      }
+      fish.instanceMatrix.needsUpdate = true;
+    }
+
+    // ---------------------------------------------------------------------
+    // 潜水员控制：指针锁定看 + 沿视线游动
+    // ---------------------------------------------------------------------
+    const overlay = document.getElementById('overlay');
+    const keys = {};
+    let yaw = Math.PI;   // 朝向 -Z 初始大致看向鱼群
+    let pitch = 0;
+    let locked = false;
+
+    overlay.addEventListener('click', () => renderer.domElement.requestPointerLock());
+    renderer.domElement.addEventListener('click', () => {
+      if (!locked) renderer.domElement.requestPointerLock();
+    });
+
+    document.addEventListener('pointerlockchange', () => {
+      locked = document.pointerLockElement === renderer.domElement;
+      overlay.classList.toggle('hidden', locked);
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (!locked) return;
+      const sens = 0.0022;
+      yaw   -= e.movementX * sens;
+      pitch -= e.movementY * sens;
+      const lim = Math.PI / 2 - 0.05;
+      pitch = Math.max(-lim, Math.min(lim, pitch));
+    });
+
+    window.addEventListener('keydown', (e) => { keys[e.code] = true; });
+    window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+    const moveDir = new THREE.Vector3();
+    const fwd = new THREE.Vector3();
+    const right = new THREE.Vector3();
+    const SWIM_SPEED = 22;
+
+    function updateDiver(dt) {
+      // 由 yaw/pitch 构造朝向
+      const cp = Math.cos(pitch);
+      fwd.set(
+        Math.sin(yaw) * cp,
+        Math.sin(pitch),
+        Math.cos(yaw) * cp
+      ).normalize();
+      right.crossVectors(fwd, _up).normalize();
+
+      moveDir.set(0, 0, 0);
+      if (keys['KeyW'] || keys['ArrowUp'])    moveDir.add(fwd);
+      if (keys['KeyS'] || keys['ArrowDown'])  moveDir.sub(fwd);
+      if (keys['KeyD'] || keys['ArrowRight']) moveDir.add(right);
+      if (keys['KeyA'] || keys['ArrowLeft'])  moveDir.sub(right);
+      if (keys['Space'])      moveDir.y += 1;
+      if (keys['ShiftLeft'] || keys['ShiftRight']) moveDir.y -= 1;
+
+      if (moveDir.lengthSq() > 0) {
+        moveDir.normalize().multiplyScalar(SWIM_SPEED * dt);
+        camera.position.add(moveDir);
+      }
+
+      // 限制不要钻到海底以下或浮太高
+      camera.position.y = Math.max(-34, Math.min(70, camera.position.y));
+
+      // 应用视角
+      const target = _tmp.copy(camera.position).add(fwd);
+      camera.lookAt(target);
+    }
+
+    // ---------------------------------------------------------------------
+    // 主循环
+    // ---------------------------------------------------------------------
+    const clock = new THREE.Clock();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      let dt = clock.getDelta();
+      if (dt > 0.05) dt = 0.05; // 防止切后台回来时大跳
+
+      updateDiver(dt);
+      updateBoids(dt, camera.position);
+
+      // 微粒缓慢上浮
+      const p = window.__particles;
+      const arr = p.geometry.attributes.position.array;
+      for (let i = 1; i < arr.length; i += 3) {
+        arr[i] += dt * 1.5;
+        if (arr[i] > 50) arr[i] = -50;
+      }
+      p.geometry.attributes.position.needsUpdate = true;
+
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
