@@ -183,7 +183,7 @@
       return g;
     }
 
-    function makeFishGeometry() {
+    function makeFishGeometry(colors) {
       // 鱼身侧面轮廓（半径, 沿体轴位置），绕轴旋转成纺锤形回转体
       const stations = [
         [-0.78, 0.015], // 尾柄末端
@@ -201,9 +201,9 @@
       body.rotateX(Math.PI / 2);   // 旋转轴 Y → Z，吻部指向 +Z
       body.scale(0.46, 1.0, 1.0);  // 侧扁：压窄 X 方向，鱼身变得「高而薄」
 
-      // 反荫蔽：背部深蓝、腹部银白 —— 真实鱼类的典型配色
-      const back = new THREE.Color(0x23455f);
-      const belly = new THREE.Color(0xe6eff5);
+      // 反荫蔽：背部深、腹部浅 —— 真实鱼类的典型配色（颜色随鱼种而定）
+      const back = new THREE.Color(colors.back);
+      const belly = new THREE.Color(colors.belly);
       const bp = body.attributes.position;
       const bcol = [];
       for (let i = 0; i < bp.count; i++) {
@@ -213,7 +213,7 @@
       }
       body.setAttribute('color', new THREE.Float32BufferAttribute(bcol, 3));
 
-      const finColor = new THREE.Color(0x5d7e96);
+      const finColor = new THREE.Color(colors.fin);
 
       // 尾鳍（分叉的扇形）
       const caudal = flatFin(
@@ -234,59 +234,74 @@
       return mergeGeometries([body, caudal, dorsal, anal]);
     }
 
-    const NUM_FISH = 200;
-    const fishGeo = makeFishGeometry();
     const fishMat = new THREE.MeshStandardMaterial({
       vertexColors: true, roughness: 0.45, metalness: 0.5,
       side: THREE.DoubleSide   // 鳍是单层面片，双面可见
     });
-    const fish = new THREE.InstancedMesh(fishGeo, fishMat, NUM_FISH);
-    fish.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    scene.add(fish);
 
-    // 每条鱼整体明暗略有差异，增加群体层次（与顶点颜色相乘）
-    const _c = new THREE.Color();
-    for (let i = 0; i < NUM_FISH; i++) {
-      const b = 0.82 + Math.random() * 0.18;
-      _c.setRGB(b, b, b * 1.02);
-      fish.setColorAt(i, _c);
-    }
-    if (fish.instanceColor) fish.instanceColor.needsUpdate = true;
-
-    // ---------------------------------------------------------------------
-    // Boids 数据
-    // ---------------------------------------------------------------------
-    const positions = [];
-    const velocities = [];
-    for (let i = 0; i < NUM_FISH; i++) {
-      positions.push(new THREE.Vector3(
-        (Math.random() - 0.5) * 50,
-        (Math.random() - 0.5) * 30,
-        (Math.random() - 0.5) * 50
-      ));
-      velocities.push(new THREE.Vector3(
-        (Math.random() - 0.5),
-        (Math.random() - 0.5) * 0.5,
-        (Math.random() - 0.5)
-      ).normalize().multiplyScalar(6));
-    }
-
-    // Boids 参数（偏向真实鱼群：转向平滑、群体紧凑、巡游从容）
-    const PARAMS = {
-      perception: 7,       // 邻居感知半径
-      separationDist: 2.0, // 分离距离
-      maxSpeed: 9,
-      minSpeed: 4.5,
+    // 各鱼种共享的环境参数（转向、边界、躲避潜水员）
+    const SHARED = {
       maxForce: 7,         // 最大转向加速度（越小转向越平滑）
-      alignW: 1.5,         // 对齐：鱼群方向一致是真实鱼群最显著的特征
-      cohesionW: 1.0,
-      separationW: 1.4,
-      boundsRadius: 42,    // 活动范围（球）
+      boundsRadius: 44,    // 活动范围（球）
       boundsW: 4,
       diverFear: 14,       // 受潜水员惊吓的距离
       diverW: 8,
       damping: 0.06,       // 速度阻尼，抑制抖动
     };
+
+    // 三个不同的鱼种：体型 / 颜色 / 数量 / 习性各异，且只与同类聚群
+    const SPECIES = [
+      { // 小银鱼：数量多、体型小、群体紧密而灵动
+        name: 'sardine', count: 130, size: 0.55,
+        back: 0x2b5168, belly: 0xeaf2f7, fin: 0x7592a6,
+        maxSpeed: 11, minSpeed: 5, perception: 6, separationDist: 1.5,
+        alignW: 1.8, cohesionW: 1.2, separationW: 1.5,
+      },
+      { // 金鳞鱼：中等体型、金黄色、群体适中
+        name: 'golden', count: 55, size: 1.05,
+        back: 0xb8761a, belly: 0xf4e6b0, fin: 0xe2a836,
+        maxSpeed: 8, minSpeed: 4, perception: 7, separationDist: 2.3,
+        alignW: 1.5, cohesionW: 1.0, separationW: 1.4,
+      },
+      { // 大型鱼：体型大、数量少、钢蓝色、巡游从容、群体松散
+        name: 'tuna', count: 18, size: 2.0,
+        back: 0x2a3d50, belly: 0xc6d2db, fin: 0x47596b,
+        maxSpeed: 7, minSpeed: 3.5, perception: 12, separationDist: 4.5,
+        alignW: 1.3, cohesionW: 0.8, separationW: 1.7,
+      },
+    ];
+
+    // 每个鱼种一个 InstancedMesh 与独立的 Boids 数据
+    const flocks = SPECIES.map((sp, si) => {
+      const geo = makeFishGeometry({ back: sp.back, belly: sp.belly, fin: sp.fin });
+      const mesh = new THREE.InstancedMesh(geo, fishMat, sp.count);
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      scene.add(mesh);
+
+      const positions = [], velocities = [], scales = [], headings = [];
+      // 各鱼种初始聚在不同区域，强化「不同鱼群」的观感
+      const cx = (si - 1) * 24, cz = (si % 2 ? 1 : -1) * 16;
+      const _cc = new THREE.Color();
+      for (let i = 0; i < sp.count; i++) {
+        positions.push(new THREE.Vector3(
+          cx + (Math.random() - 0.5) * 16,
+          (Math.random() - 0.5) * 14,
+          cz + (Math.random() - 0.5) * 16
+        ));
+        const v = new THREE.Vector3(
+          Math.random() - 0.5, (Math.random() - 0.5) * 0.4, Math.random() - 0.5
+        ).normalize().multiplyScalar(sp.minSpeed + 1);
+        velocities.push(v);
+        headings.push(v.clone().normalize());   // 平滑朝向，逐帧缓慢转向速度方向
+        // size 通过实例缩放实现（含个体差异），几何体保持单位尺寸
+        scales.push(sp.size * (0.9 + Math.random() * 0.2));
+        const b = 0.82 + Math.random() * 0.18;
+        _cc.setRGB(b, b, b * 1.02);   // 同类间细微明暗差异，增加层次
+        mesh.setColorAt(i, _cc);
+      }
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      return { sp, mesh, positions, velocities, scales, headings };
+    });
 
     // 复用的临时向量，避免每帧分配
     const _align = new THREE.Vector3();
@@ -297,12 +312,9 @@
     const _accel = new THREE.Vector3();
     const _tmp = new THREE.Vector3();
     const _matrix = new THREE.Matrix4();
-    const _matrix2 = new THREE.Matrix4();
-    const _matrix3 = new THREE.Matrix4();
-    const _quat = new THREE.Quaternion();
-    const _scale = new THREE.Vector3(1, 1, 1);
+    const _rt = new THREE.Vector3();     // 朝向矩阵：右轴
+    const _upv = new THREE.Vector3();    // 朝向矩阵：上轴
     const _up = new THREE.Vector3(0, 1, 0);
-    const _forward = new THREE.Vector3(0, 0, 1);
 
     function limit(v, max) {
       if (v.lengthSq() > max * max) v.setLength(max);
@@ -310,113 +322,119 @@
     }
 
     function updateBoids(dt, diverPos) {
-      for (let i = 0; i < NUM_FISH; i++) {
-        const pos = positions[i];
-        const vel = velocities[i];
+      for (const flock of flocks) {
+        const { sp, mesh, positions, velocities, scales, headings } = flock;
+        const n = positions.length;
 
-        _align.set(0, 0, 0);
-        _cohes.set(0, 0, 0);
-        _separ.set(0, 0, 0);
-        let total = 0;
-        let sepTotal = 0;
+        for (let i = 0; i < n; i++) {
+          const pos = positions[i];
+          const vel = velocities[i];
 
-        for (let j = 0; j < NUM_FISH; j++) {
-          if (i === j) continue;
-          const other = positions[j];
-          const d = pos.distanceTo(other);
-          if (d < PARAMS.perception) {
-            _align.add(velocities[j]);
-            _cohes.add(other);
-            total++;
-            if (d < PARAMS.separationDist && d > 0) {
-              _diff.subVectors(pos, other).divideScalar(d * d);
-              _separ.add(_diff);
-              sepTotal++;
+          _align.set(0, 0, 0);
+          _cohes.set(0, 0, 0);
+          _separ.set(0, 0, 0);
+          let total = 0;
+          let sepTotal = 0;
+
+          // 只和同种鱼聚群、对齐 —— 不同鱼群各自成群
+          for (let j = 0; j < n; j++) {
+            if (i === j) continue;
+            const other = positions[j];
+            const d = pos.distanceTo(other);
+            if (d < sp.perception) {
+              _align.add(velocities[j]);
+              _cohes.add(other);
+              total++;
+              if (d < sp.separationDist && d > 0) {
+                _diff.subVectors(pos, other).divideScalar(d * d);
+                _separ.add(_diff);
+                sepTotal++;
+              }
             }
           }
+
+          _accel.set(0, 0, 0);
+
+          if (total > 0) {
+            // 对齐
+            _align.divideScalar(total).setLength(sp.maxSpeed).sub(vel);
+            limit(_align, SHARED.maxForce);
+            _accel.addScaledVector(_align, sp.alignW);
+
+            // 聚合
+            _cohes.divideScalar(total).sub(pos);
+            if (_cohes.lengthSq() > 0) _cohes.setLength(sp.maxSpeed).sub(vel);
+            limit(_cohes, SHARED.maxForce);
+            _accel.addScaledVector(_cohes, sp.cohesionW);
+          }
+
+          if (sepTotal > 0) {
+            _separ.divideScalar(sepTotal);
+            if (_separ.lengthSq() > 0) _separ.setLength(sp.maxSpeed).sub(vel);
+            limit(_separ, SHARED.maxForce);
+            _accel.addScaledVector(_separ, sp.separationW);
+          }
+
+          // 边界：超出活动球面时拉回中心
+          const distFromCenter = pos.length();
+          if (distFromCenter > SHARED.boundsRadius) {
+            _steer.copy(pos).multiplyScalar(-1).setLength(sp.maxSpeed).sub(vel);
+            limit(_steer, SHARED.maxForce * 2);
+            const over = (distFromCenter - SHARED.boundsRadius) / 10;
+            _accel.addScaledVector(_steer, SHARED.boundsW * (1 + over));
+          }
+
+          // 躲避潜水员（所有鱼种都会受惊）
+          _diff.subVectors(pos, diverPos);
+          const dDiver = _diff.length();
+          if (dDiver < SHARED.diverFear && dDiver > 0) {
+            _diff.setLength(sp.maxSpeed).sub(vel);
+            limit(_diff, SHARED.maxForce * 3);
+            const fear = 1 - dDiver / SHARED.diverFear;
+            _accel.addScaledVector(_diff, SHARED.diverW * fear);
+          }
+
+          // 积分 + 阻尼
+          vel.addScaledVector(_accel, dt);
+          vel.multiplyScalar(1 - SHARED.damping * dt);
+
+          // 速度限制（保持最小巡游速度，鱼不会停下）
+          const speed = vel.length();
+          if (speed > sp.maxSpeed) vel.setLength(sp.maxSpeed);
+          else if (speed < sp.minSpeed) vel.setLength(sp.minSpeed);
+
+          pos.addScaledVector(vel, dt);
         }
 
-        _accel.set(0, 0, 0);
+        // 平滑转向系数：与帧率无关（时间常数约 0.3 秒）
+        const turn = 1 - Math.exp(-3.2 * dt);
 
-        if (total > 0) {
-          // 对齐
-          _align.divideScalar(total).setLength(PARAMS.maxSpeed).sub(vel);
-          limit(_align, PARAMS.maxForce);
-          _accel.addScaledVector(_align, PARAMS.alignW);
+        // 写入实例矩阵
+        for (let i = 0; i < n; i++) {
+          const pos = positions[i];
+          const hd = headings[i];
 
-          // 聚合
-          _cohes.divideScalar(total).sub(pos);
-          if (_cohes.lengthSq() > 0) _cohes.setLength(PARAMS.maxSpeed).sub(vel);
-          limit(_cohes, PARAMS.maxForce);
-          _accel.addScaledVector(_cohes, PARAMS.cohesionW);
+          // 朝向缓慢转向速度方向，而不是逐帧硬切 —— 消除抖动
+          _tmp.copy(velocities[i]).normalize();
+          hd.lerp(_tmp, turn).normalize();
+
+          // 用固定上方向手动构造朝向（X=右, Y=上, Z=前=hd），
+          // 避免 setFromUnitVectors 在反向朝向时的滚转翻转
+          _rt.crossVectors(_up, hd);
+          if (_rt.lengthSq() < 1e-6) _rt.set(1, 0, 0); // 垂直游动时的兜底
+          _rt.normalize();
+          _upv.crossVectors(hd, _rt).normalize();
+
+          const s = scales[i];
+          const e = _matrix.elements;
+          e[0] = _rt.x * s;  e[1] = _rt.y * s;  e[2] = _rt.z * s;  e[3] = 0;
+          e[4] = _upv.x * s; e[5] = _upv.y * s; e[6] = _upv.z * s; e[7] = 0;
+          e[8] = hd.x * s;   e[9] = hd.y * s;   e[10] = hd.z * s;  e[11] = 0;
+          e[12] = pos.x;     e[13] = pos.y;     e[14] = pos.z;     e[15] = 1;
+          mesh.setMatrixAt(i, _matrix);
         }
-
-        if (sepTotal > 0) {
-          _separ.divideScalar(sepTotal);
-          if (_separ.lengthSq() > 0) _separ.setLength(PARAMS.maxSpeed).sub(vel);
-          limit(_separ, PARAMS.maxForce);
-          _accel.addScaledVector(_separ, PARAMS.separationW);
-        }
-
-        // 边界：超出活动球面时拉回中心
-        const distFromCenter = pos.length();
-        if (distFromCenter > PARAMS.boundsRadius) {
-          _steer.copy(pos).multiplyScalar(-1).setLength(PARAMS.maxSpeed).sub(vel);
-          limit(_steer, PARAMS.maxForce * 2);
-          const over = (distFromCenter - PARAMS.boundsRadius) / 10;
-          _accel.addScaledVector(_steer, PARAMS.boundsW * (1 + over));
-        }
-
-        // 躲避潜水员
-        _diff.subVectors(pos, diverPos);
-        const dDiver = _diff.length();
-        if (dDiver < PARAMS.diverFear && dDiver > 0) {
-          _diff.setLength(PARAMS.maxSpeed).sub(vel);
-          limit(_diff, PARAMS.maxForce * 3);
-          const fear = 1 - dDiver / PARAMS.diverFear;
-          _accel.addScaledVector(_diff, PARAMS.diverW * fear);
-        }
-
-        // 积分 + 阻尼
-        vel.addScaledVector(_accel, dt);
-        vel.multiplyScalar(1 - PARAMS.damping * dt);
-
-        // 速度限制（保持最小巡游速度，鱼不会停下）
-        const speed = vel.length();
-        if (speed > PARAMS.maxSpeed) vel.setLength(PARAMS.maxSpeed);
-        else if (speed < PARAMS.minSpeed) vel.setLength(PARAMS.minSpeed);
-
-        pos.addScaledVector(vel, dt);
+        mesh.instanceMatrix.needsUpdate = true;
       }
-
-      // 写入实例矩阵
-      const t = performance.now() * 0.001;
-      for (let i = 0; i < NUM_FISH; i++) {
-        const pos = positions[i];
-        const vel = velocities[i];
-        _tmp.copy(vel).normalize();
-        // 让鱼朝向游动方向
-        _quat.setFromUnitVectors(_forward, _tmp);
-
-        // 摆尾：绕鱼头附近的支点旋转 —— 头部基本不动、尾部左右摆，像真正在游
-        const speed = vel.length();
-        const headZ = 0.6;
-        const wiggle = Math.sin(t * (0.9 + speed * 0.18) + i * 1.7) * 0.11;
-        // PivotWiggle = T(headZ) · Ry(wiggle) · T(-headZ)
-        _matrix.makeTranslation(0, 0, -headZ);
-        _matrix2.makeRotationY(wiggle);
-        _matrix.premultiply(_matrix2);
-        _matrix3.makeTranslation(0, 0, headZ);
-        _matrix.premultiply(_matrix3);
-        // 再叠加朝向，并平移到世界坐标
-        _matrix2.makeRotationFromQuaternion(_quat);
-        _matrix.premultiply(_matrix2);
-        _matrix.elements[12] += pos.x;
-        _matrix.elements[13] += pos.y;
-        _matrix.elements[14] += pos.z;
-        fish.setMatrixAt(i, _matrix);
-      }
-      fish.instanceMatrix.needsUpdate = true;
     }
 
     // ---------------------------------------------------------------------
